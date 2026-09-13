@@ -10,7 +10,11 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 @NoArgsConstructor
 @Builder
-public class LoanActiveRequest {
-    @NotBlank
-    private String status;
+public class LoginRequest {
+
+    @NotBlank(message = "username wajib diisi")
+    private String username;
+
+    @NotBlank(message = "password wajib diisi")
+    private String password;
 }

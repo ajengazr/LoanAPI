@@ -2,26 +2,27 @@ package com.ajeng.uts_loan.dto;
 
 import java.time.LocalDate;
 
-import jakarta.validation.constraints.NotNull;
+import com.ajeng.uts_loan.enums.PaymentMethod;
+
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+/** Kriteria pencarian pembayaran. Field loadId sebelumnya salah ketik. */
 @Data
 @AllArgsConstructor
 @NoArgsConstructor
 @Builder
 public class FindAllPaymentRequest {
-    private Integer loadId;
+
+    private Integer loanId;
+
     private LocalDate paymentDate;
-    private String paymentMethod;
-    
-    @NotNull
+
+    private PaymentMethod paymentMethod;
+
     private Integer page;
 
-    @NotNull
     private Integer size;
-
-
 }

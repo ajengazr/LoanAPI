@@ -1,15 +1,17 @@
 package com.ajeng.uts_loan.services;
 
+import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -17,278 +19,230 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.ajeng.uts_loan.dto.FindAllLoanRequest;
-import com.ajeng.uts_loan.dto.LoanActiveResponse;
 import com.ajeng.uts_loan.dto.LoanHistoryResponse;
 import com.ajeng.uts_loan.dto.LoanRequest;
 import com.ajeng.uts_loan.dto.LoanResponse;
-import com.ajeng.uts_loan.dto.PaidResponse;
-import com.ajeng.uts_loan.dto.PaidResponseByCustomerType;
 import com.ajeng.uts_loan.dto.PaymentHistoryResponse;
+import com.ajeng.uts_loan.dto.PortfolioReportResponse;
+import com.ajeng.uts_loan.dto.PortfolioTotals;
 import com.ajeng.uts_loan.dto.UpdateLoanRequest;
-import com.ajeng.uts_loan.exception.DataNotFoundException;
+import com.ajeng.uts_loan.enums.CustomerType;
 import com.ajeng.uts_loan.models.Customer;
 import com.ajeng.uts_loan.models.Loan;
 import com.ajeng.uts_loan.repositories.CustomerRepository;
 import com.ajeng.uts_loan.repositories.LoanRepository;
+import com.ajeng.uts_loan.repositories.PaymentRepository;
+import com.ajeng.uts_loan.support.Money;
+import com.ajeng.uts_loan.support.TenorCalculator;
 
+import jakarta.persistence.criteria.JoinType;
 import jakarta.persistence.criteria.Predicate;
 
 @Service
 public class LoanService {
-    
-    @Autowired
-    private LoanRepository loanRepository;
 
-    @Autowired
-    private ValidationServices validationServices;
+    private final LoanRepository loanRepository;
+    private final CustomerRepository customerRepository;
+    private final PaymentRepository paymentRepository;
+    private final Clock clock;
 
-    @Autowired
-    private CustomerRepository customerRepository;
-
+    public LoanService(LoanRepository loanRepository, CustomerRepository customerRepository,
+            PaymentRepository paymentRepository, Clock clock) {
+        this.loanRepository = loanRepository;
+        this.customerRepository = customerRepository;
+        this.paymentRepository = paymentRepository;
+        this.clock = clock;
+    }
 
     @Transactional
-    public LoanResponse create(LoanRequest request){
-        validationServices.validate(request);
-
+    public LoanResponse create(LoanRequest request) {
         Customer customer = customerRepository.findById(request.getCustomerId())
-                                                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Customer Tidak Ditemukan."));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Nasabah dengan id " + request.getCustomerId() + " tidak ditemukan"));
+
+        BigDecimal amount = requirePositive(Money.normalize(request.getAmount()), "amount");
 
         Loan loan = new Loan();
-        loan.setAmount(request.getAmount());
-        loan.setRemain(request.getAmount());
-        loan.setStartDate(request.getStartDate());
-        loan.setTenor(request.getTenor());
         loan.setCustomer(customer);
+        loan.setAmount(amount);
+        loan.setRemain(amount);
+        loan.setStartDate(request.getStartDate());
+        loan.setTenor(TenorCalculator.normalize(request.getTenor()));
+        loan.setDueDate(TenorCalculator.dueDateFrom(request.getStartDate(), request.getTenor()));
+        loan.recalculateStatus(today());
 
-        LocalDate dueDate = calculateDueDate(request.getStartDate(), request.getTenor());
-        loan.setDueDate(dueDate);
-
-        if(dueDate.isBefore(LocalDate.now())){
-            loan.setStatus("Overdue");
-        }else{
-            loan.setStatus("Active");
-        }
-
-        loanRepository.save(loan);
-        return toLoanResponse(loan);
+        return toLoanResponse(loanRepository.save(loan));
     }
 
-    private LocalDate calculateDueDate(LocalDate startDate, String tenor){
-        String[] parts = tenor.split(" "); 
-        if (parts.length < 2) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Format tenor tidak valid");
-        }
-
-        int value = Integer.parseInt(parts[0]); 
-        String unit = parts[1].toLowerCase(); 
-    
-        return switch (unit) {
-            case "hari" -> startDate.plusDays(value);
-            case "minggu" -> startDate.plusWeeks(value);
-            case "bulan" -> startDate.plusMonths(value);
-            case "tahun" -> startDate.plusYears(value);
-            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Satuan tenor tidak valid");
-        };    
-    }
-
-    public LoanResponse toLoanResponse(Loan loan){
-        return LoanResponse.builder()
-                    .loanId(loan.getLoanId())
-                    .customerId(loan.getCustomer().getCustomerId())
-                    .amount(loan.getAmount())
-                    .tenor(loan.getTenor())
-                    .startDate(loan.getStartDate())
-                    .dueDate(loan.getDueDate())
-                    .remain(loan.getRemain())
-                    .status(loan.getStatus())
-                    .build();
+    @Transactional(readOnly = true)
+    public LoanResponse findById(Integer loanId) {
+        return toLoanResponse(requireLoan(loanId));
     }
 
     @Transactional(readOnly = true)
     public Page<LoanResponse> findAllLoan(FindAllLoanRequest request) {
         Specification<Loan> specification = (root, query, builder) -> {
+            // Nasabah ikut diambil dalam kueri yang sama supaya pemetaan respons
+            // tidak memicu satu kueri tambahan per baris. Dilewati pada kueri
+            // hitung, karena count tidak boleh membawa fetch join.
+            if (query != null && !Long.class.equals(query.getResultType())
+                    && !long.class.equals(query.getResultType())) {
+                root.fetch("customer", JoinType.LEFT);
+            }
+
             List<Predicate> predicates = new ArrayList<>();
+
             if (Objects.nonNull(request.getCustomerId())) {
                 predicates.add(builder.equal(root.get("customer").get("customerId"), request.getCustomerId()));
             }
 
             if (Objects.nonNull(request.getStatus())) {
-                predicates.add(builder.like(root.get("status"), "%" + request.getStatus() + "%"));
+                predicates.add(builder.equal(root.get("status"), request.getStatus()));
             }
 
             if (Objects.nonNull(request.getTenor())) {
-                predicates.add(builder.like(root.get("tenor"), "%" + request.getTenor() + "%"));
+                predicates.add(builder.like(builder.lower(root.get("tenor")),
+                        "%" + request.getTenor().toLowerCase(Locale.ROOT) + "%"));
             }
 
-            return query.where(predicates.toArray(new Predicate[] {})).getRestriction();
+            return builder.and(predicates.toArray(new Predicate[0]));
         };
 
-        Pageable pageable = PageRequest.of(request.getPage(), request.getSize());
-        Page<Loan> loan = loanRepository.findAll(specification, pageable);
+        Pageable pageable = PageRequest.of(request.getPage(), request.getSize(), Sort.by("loanId").descending());
 
-        if (loan.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Data loan tidak tersedia.");
-        }
-
-        List<LoanResponse> loanResponses = loan.getContent().stream()
-                .map(this::toLoanResponse).toList();
-
-        return new PageImpl<>(loanResponses, pageable, loan.getTotalElements());
+        return loanRepository.findAll(specification, pageable).map(this::toLoanResponse);
     }
 
+    /**
+     * Penyuntingan pinjaman.
+     *
+     * <p>Sisa tidak lagi dihitung dari selisih berantai, melainkan diturunkan
+     * ulang dari pokok baru dikurangi jumlah yang sudah dibayar. Bentuk ini
+     * benar menurut konstruksi: mustahil menghasilkan sisa negatif.
+     */
     @Transactional
-    public LoanResponse update(UpdateLoanRequest request){
-        validationServices.validate(request);
+    public LoanResponse update(Integer loanId, UpdateLoanRequest request) {
+        Loan loan = requireLoan(loanId);
 
-        Loan loan = loanRepository.findById(request.getLoanId())
-                                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Loan not found."));
-                                
-        if(request.getAmount() < loan.getRemain()){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Jumlah pinjaman tidak boleh lebih kecil dari sisa pinjaman");
+        BigDecimal newAmount = requirePositive(Money.normalize(request.getAmount()), "amount");
+        BigDecimal alreadyPaid = loan.paidAmount();
+
+        if (newAmount.compareTo(alreadyPaid) < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Pokok pinjaman tidak boleh lebih kecil dari jumlah yang sudah dibayar (" + alreadyPaid + ")");
         }
 
-        Integer amountUpdate = request.getAmount() - loan.getAmount();
-        Integer tampRemain = loan.getRemain();
-        Integer resultRemain = amountUpdate + tampRemain;
+        loan.setAmount(newAmount);
+        loan.setRemain(newAmount.subtract(alreadyPaid));
+        loan.setStartDate(request.getStartDate());
+        loan.setTenor(TenorCalculator.normalize(request.getTenor()));
+        loan.setDueDate(TenorCalculator.dueDateFrom(request.getStartDate(), request.getTenor()));
+        loan.recalculateStatus(today());
 
-        loan.setAmount(request.getAmount());
-        loan.setStartDate(request.getStarDate());
-        loan.setRemain(resultRemain);
-        loan.setTenor(request.getTenor());
-        LocalDate dueDate = calculateDueDate(request.getStarDate(), request.getTenor());
-        loan.setDueDate(dueDate);
-
-        if(dueDate.isBefore(LocalDate.now())){
-            loan.setStatus("Overdue");
-        }else{
-            loan.setStatus("Active");
-        }
-
-        loanRepository.save(loan);
-
-        return toLoanResponse(loan);
+        return toLoanResponse(loanRepository.save(loan));
     }
 
+    /**
+     * Penghapusan pinjaman, ditolak bila sudah ada pembayaran tercatat.
+     * Pembayaran adalah catatan keuangan; membuangnya lewat penghapusan
+     * berantai akan menghilangkan jejak audit.
+     */
     @Transactional
-    public void delete(Integer loanId){
-        Loan loan = loanRepository.findById(loanId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Pinjaman tidak ditemukan"));
+    public void delete(Integer loanId) {
+        Loan loan = requireLoan(loanId);
+
+        if (paymentRepository.existsByLoan(loan)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Pinjaman tidak dapat dihapus karena sudah memiliki riwayat pembayaran");
+        }
+
         loanRepository.delete(loan);
     }
 
+    /** Laporan portofolio. Penjumlahan dikerjakan basis data, bukan di heap. */
     @Transactional(readOnly = true)
-    public List<LoanActiveResponse> loanActive(String request){
-        Specification<Loan> specification = (root, query, builder) -> {
-            List<Predicate> predicates = new ArrayList<>();
-            if(Objects.nonNull(request)){
-                predicates.add(builder.like(root.get("status"), "%" + request + "%"));
-            }
-            return query.where(predicates.toArray(new Predicate[] {})).getRestriction();
-        };
+    public PortfolioReportResponse portfolioReport(CustomerType customerType) {
+        PortfolioTotals totals = customerType == null
+                ? loanRepository.sumPortfolio()
+                : loanRepository.sumPortfolioByCustomerType(customerType);
 
-        List<Loan> loan = loanRepository.findAll(specification);
-
-        if (loan.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Data loan tidak tersedia.");
-        }
-
-
-        return loan.stream()
-                    .map(this::toLoanActive)
-                    .toList();
-    }
-
-    public LoanActiveResponse toLoanActive(Loan loan){
-        return LoanActiveResponse.builder()
-                            .loanId(loan.getLoanId())
-                            .customerId(loan.getCustomer().getCustomerId())
-                            .accountNumber(loan.getCustomer().getAccountNumber())
-                            .customerName(loan.getCustomer().getCustomerName())
-                            .amount(loan.getAmount())
-                            .remain(loan.getRemain())
-                            .startDate(loan.getStartDate())
-                            .dueDate(loan.getDueDate())
-                            .status(loan.getStatus())
-                            .build();
-
+        return PortfolioReportResponse.builder()
+                .customerType(customerType)
+                .totalPaid(Money.orZero(totals.totalPaid()))
+                .totalUnpaid(Money.orZero(totals.totalUnpaid()))
+                .build();
     }
 
     @Transactional(readOnly = true)
-    public PaidResponse loanReport(){
-        List<Loan> loans = loanRepository.findAll();
-        
-        Integer totalPaid = 0;
-        Integer totalUnpaid = 0;
-        
-        for (Loan loan : loans) {
-            totalPaid += loan.getAmount() - loan.getRemain();
-            totalUnpaid += loan.getRemain();
+    public List<LoanHistoryResponse> loanHistory(Integer customerId) {
+        // Memastikan nasabahnya memang ada, supaya id asing dibalas 404 alih-alih
+        // daftar kosong yang menyesatkan.
+        if (!customerRepository.existsById(customerId)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    "Nasabah dengan id " + customerId + " tidak ditemukan");
         }
 
-        return PaidResponse.builder()
-                            .totalPaid(totalPaid)
-                            .totalUnpaid(totalUnpaid)
-                            .build();
-
+        return loanRepository.findHistoryByCustomerId(customerId).stream()
+                .map(this::toLoanHistoryResponse)
+                .toList();
     }
 
-    @Transactional
-    public PaidResponseByCustomerType loanReportByCustomerType(String customerType){
-        List<Customer> customers = customerRepository.findAllByCustomerType(customerType);
-
-        if(customers.isEmpty()){
-            throw new DataNotFoundException("Customers dengan type " + customerType + " Tidak Ditemukan");
-        }
-
-        List<Loan> loans = loanRepository.findAllByCustomerIn(customers);
-
-        if(loans.isEmpty()){
-            throw new DataNotFoundException("Loans Tidak Ditemukan"); 
-        }
-
-        Integer totalPaid = 0;
-        Integer totalUnpaid = 0;
-
-        for (Loan loan : loans) {
-            totalPaid += loan.getAmount() - loan.getRemain();
-            totalUnpaid += loan.getRemain();
-        }
-
-        return PaidResponseByCustomerType.builder().customerType(customerType)
-                                                    .totalPaid(totalPaid)
-                                                    .totalUnpaid(totalUnpaid)
-                                                    .build();
+    Loan requireLoan(Integer loanId) {
+        return loanRepository.findByIdWithCustomer(loanId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Pinjaman dengan id " + loanId + " tidak ditemukan"));
     }
 
-    @Transactional(readOnly = true)
-    public List<LoanHistoryResponse> getAllLoan(String accountNumber) {
-        Customer customer = customerRepository.findByAccountNumber(accountNumber)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Customer not found"));
-    
-        List<Loan> loans = loanRepository.findAllByCustomer(customer);
-    
-        if (loans.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No loans found for this customer");
+    private BigDecimal requirePositive(BigDecimal value, String fieldName) {
+        if (value == null || value.signum() <= 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, fieldName + " harus lebih besar dari nol");
         }
-    
-        return loans.stream().map(loan -> {
-    
-            List<PaymentHistoryResponse> paymentHistoryResponses = loan.getPayments().stream()
-                    .map(payment -> new PaymentHistoryResponse(
-                            payment.getPaymentId(),
-                            payment.getAmount(),
-                            payment.getPaymentDate(),
-                            payment.getPaymentMethod()))
-                    .toList();
-    
-            return new LoanHistoryResponse(
-                    loan.getLoanId(),
-                    loan.getAmount(),
-                    loan.getRemain(),
-                    loan.getStartDate(),
-                    loan.getDueDate(),
-                    loan.getTenor(),
-                    loan.getStatus(),
-                    paymentHistoryResponses);
-        }).toList();
+        return value;
+    }
+
+    private LocalDate today() {
+        return LocalDate.now(clock);
+    }
+
+    public LoanResponse toLoanResponse(Loan loan) {
+        Customer customer = loan.getCustomer();
+
+        return LoanResponse.builder()
+                .loanId(loan.getLoanId())
+                .customerId(customer.getCustomerId())
+                .accountNumber(customer.getAccountNumber())
+                .customerName(customer.getCustomerName())
+                .amount(loan.getAmount())
+                .remain(loan.getRemain())
+                .paidAmount(loan.paidAmount())
+                .startDate(loan.getStartDate())
+                .dueDate(loan.getDueDate())
+                .tenor(loan.getTenor())
+                .status(loan.getStatus())
+                .build();
+    }
+
+    private LoanHistoryResponse toLoanHistoryResponse(Loan loan) {
+        List<PaymentHistoryResponse> payments = loan.getPayments().stream()
+                .map(payment -> PaymentHistoryResponse.builder()
+                        .paymentId(payment.getPaymentId())
+                        .amount(payment.getAmount())
+                        .paymentDate(payment.getPaymentDate())
+                        .paymentMethod(payment.getPaymentMethod())
+                        .build())
+                .sorted((left, right) -> right.getPaymentDate().compareTo(left.getPaymentDate()))
+                .toList();
+
+        return LoanHistoryResponse.builder()
+                .loanId(loan.getLoanId())
+                .amount(loan.getAmount())
+                .remain(loan.getRemain())
+                .paidAmount(loan.paidAmount())
+                .startDate(loan.getStartDate())
+                .dueDate(loan.getDueDate())
+                .tenor(loan.getTenor())
+                .status(loan.getStatus())
+                .paymentHistory(payments)
+                .build();
     }
 }

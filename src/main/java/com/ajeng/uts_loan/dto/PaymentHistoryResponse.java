@@ -1,6 +1,9 @@
 package com.ajeng.uts_loan.dto;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
+
+import com.ajeng.uts_loan.enums.PaymentMethod;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -12,8 +15,12 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @Builder
 public class PaymentHistoryResponse {
+
     private Integer paymentId;
-    private Integer amount;
+
+    private BigDecimal amount;
+
     private LocalDate paymentDate;
-    private String paymentMethod;
+
+    private PaymentMethod paymentMethod;
 }

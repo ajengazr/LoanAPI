@@ -1,5 +1,7 @@
 package com.ajeng.uts_loan.dto;
 
+import com.ajeng.uts_loan.enums.CustomerType;
+
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -21,5 +23,5 @@ public class CustomerResponse {
 
     private String address;
 
-    private String customerType;
+    private CustomerType customerType;
 }
